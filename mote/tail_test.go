@@ -5,13 +5,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"strings"
 	"testing"
 
+	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
@@ -220,5 +224,71 @@ func TestTailPeerAddr(t *testing.T) {
 		if ip != tt.ip || ok != tt.ok {
 			t.Errorf("tailPeerAddr(%q) = %v, %v; want %v, %v", tt.host, ip, ok, tt.ip, tt.ok)
 		}
+	}
+}
+
+// testTailscaled stands in for tailscaled, serving mote on the upgraded connection.
+func testTailscaled(t *testing.T, state string) *local.Client {
+	t.Helper()
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/localapi/v0/status":
+			json.NewEncoder(w).Encode(&ipnstate.Status{
+				BackendState: state,
+				Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+					key.NewNode().Public(): {HostName: "mote-test", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}},
+				},
+			})
+		case "/localapi/v0/dial":
+			if state != "Running" {
+				t.Errorf("unexpected dial while %s", state)
+				http.Error(w, "not running", http.StatusBadRequest)
+				return
+			}
+			if host, port := r.Header.Get("Dial-Host"), r.Header.Get("Dial-Port"); host != "100.64.0.1" || port != "6683" {
+				t.Errorf("dial %s:%s, want 100.64.0.1:6683", host, port)
+			}
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Upgrade", "ts-dial")
+			w.WriteHeader(http.StatusSwitchingProtocols)
+			c, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer c.Close()
+			if err := serve(c, "", nil); err != nil {
+				t.Error(err)
+			}
+		default:
+			t.Errorf("unexpected request: %s", r.URL)
+		}
+	}))
+	return &local.Client{Transport: srv.Client().Transport, OmitAuth: true}
+}
+
+func TestDialTailscaled(t *testing.T) {
+	setupDirs(t)
+	lc := testTailscaled(t, "Running")
+	ctx, cancel := context.WithCancel(t.Context())
+	c, err := dialTailscaled(ctx, lc, "test")
+	cancel() // The context is for dialing, not the session.
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := clientConn(c, "")
+	if err != nil {
+		c.Close()
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	runConn(t, conn, []string{"echo", "over tailscaled"}, "over tailscaled\n")
+}
+
+func TestDialTailscaledStopped(t *testing.T) {
+	// A stopped tailscaled may still know the peer, but it cannot route to it.
+	lc := testTailscaled(t, "Stopped")
+	if _, err := dialTailscaled(t.Context(), lc, "test"); err == nil || !strings.Contains(err.Error(), "Stopped") {
+		t.Errorf("dialTailscaled: %v, want Stopped error", err)
 	}
 }
