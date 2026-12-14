@@ -33,7 +33,7 @@ func dialServer(rawURL string) (*Conn, error) {
 		rwc, err = dialSSH(u)
 	case "tcp":
 		rwc, password, err = dialTCP(u)
-	case "tail":
+	case "tail", "tailscaled":
 		rwc, err = dialTail(u)
 	case "tailcat":
 		rwc, err = dialTailcat(u)

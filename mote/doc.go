@@ -216,6 +216,15 @@ and does not reconfigure or otherwise affect the host networking stack.
 Other programs on the machine will not use the Tailscale connection
 managed by mote.
 
+If the client machine is already on the tailnet, it can use its existing
+Tailscale identity instead of registering a separate mote node:
+
+	mote @tailscaled://servername hostname
+
+This connects to the same “mote serve tail://servername” server using
+the local tailscaled. The tailnet policy must allow the client machine
+to reach the server on TCP port 6683. No “mote login” is needed.
+
 # Using Tailcat
 
 Tailcat (https://github.com/tailscale/tailcat) is Tailscale's data plane

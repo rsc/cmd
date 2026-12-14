@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 )
@@ -190,25 +191,30 @@ func (t *tsNet) Dial(ctx context.Context, network, addr string) (net.Conn, error
 	if err != nil {
 		return nil, err
 	}
-	ip, err := t.lookup(ctx, host)
+	lc, err := t.srv.LocalClient()
+	if err != nil {
+		return nil, fmt.Errorf("tailscale: %v", err)
+	}
+	ip, err := lookupTail(ctx, lc, host, false)
 	if err != nil {
 		return nil, err
 	}
 	return t.srv.Dial(ctx, network, net.JoinHostPort(ip.String(), port))
 }
 
-// lookup resolves host on the tailnet, waiting until the context's
+// lookupTail resolves host on the tailnet, waiting until the context's
 // deadline for the host to appear: a node that has just come up may
 // not have received its list of peers yet.
-func (t *tsNet) lookup(ctx context.Context, host string) (netip.Addr, error) {
-	lc, err := t.srv.LocalClient()
-	if err != nil {
-		return netip.Addr{}, fmt.Errorf("tailscale: %v", err)
-	}
+func lookupTail(ctx context.Context, lc *local.Client, host string, system bool) (netip.Addr, error) {
 	for {
 		st, err := lc.Status(ctx)
 		if err != nil {
 			return netip.Addr{}, fmt.Errorf("tailscale status: %v", err)
+		}
+		// A stopped system tailscaled may still list peers but leave
+		// the dial to the operating system instead of routing it itself.
+		if system && st.BackendState != "Running" {
+			return netip.Addr{}, fmt.Errorf("tailscale is not running (state %s)", st.BackendState)
 		}
 		if ip, ok := tailPeerAddr(st, host); ok {
 			return ip, nil
@@ -242,18 +248,33 @@ func (t *tsNet) Close() error {
 	return t.srv.Close()
 }
 
-// dialTail connects to a tail://name server over Tailscale,
-// through the daemon holding this machine's node.
+// dialTail connects to a tail://name server using mote's own node
+// (tail://) or the machine's existing Tailscale node (tailscaled://).
 func dialTail(u *url.URL) (io.ReadWriteCloser, error) {
 	server := u.Host
 	if server == "" {
-		return nil, fmt.Errorf("server URL must have the form tail://name")
+		return nil, fmt.Errorf("server URL must have the form %s://name", u.Scheme)
+	}
+	if u.Scheme == "tailscaled" {
+		ctx, cancel := context.WithTimeout(context.Background(), daemonDialTimeout)
+		defer cancel()
+		return dialTailscaled(ctx, new(local.Client), server)
 	}
 	name, err := clientTailName()
 	if err != nil {
 		return nil, err
 	}
 	return daemonDial(name, fmt.Sprintf("mote-%s:%d", server, tailPort))
+}
+
+// dialTailscaled uses the system tailscaled. As with tsNet.Dial, pass
+// only a peer IP to the dialer, never a name it could resolve using DNS.
+func dialTailscaled(ctx context.Context, lc *local.Client, server string) (net.Conn, error) {
+	ip, err := lookupTail(ctx, lc, "mote-"+server, true)
+	if err != nil {
+		return nil, err
+	}
+	return lc.DialTCP(ctx, ip.String(), tailPort)
 }
 
 // serveTail implements "mote serve tail://name" (or "mote serve tail:"),
